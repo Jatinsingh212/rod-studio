@@ -3,6 +3,8 @@ import {
   PDFFont,
   PDFName,
   PDFPage,
+  PDFRef,
+  PDFHexString,
   StandardFonts,
   beginText,
   endText,
@@ -14,7 +16,7 @@ import {
 } from 'pdf-lib';
 import type { RodDoc } from '../../shared/types';
 import { romanLower, splitBold } from '../../shared/format';
-import { arialWidth } from './arial';
+import { arialWidth as winAnsiWidth } from './arial';
 
 /*
  * PDF layout engine for the Department's Record of Discussion.
@@ -32,6 +34,15 @@ import { arialWidth } from './arial';
  * with Arial), while line-breaking uses Arial's own advance widths so that line breaks
  * and justification follow Arial metrics as closely as possible.
  */
+
+/** The rupee sign is as wide as a digit in Arial; the standard PDF fonts do not contain it. */
+const RUPEE = '₹';
+const RUPEE_UNITS = 556;
+
+function arialWidth(text: string, bold = false, size = 12): number {
+  const parts = text.split(RUPEE);
+  return parts.reduce((w, p) => w + winAnsiWidth(p, bold, size), 0) + ((parts.length - 1) * RUPEE_UNITS * size) / 1000;
+}
 
 const PAGE_W = 612;
 const PAGE_H = 792;
@@ -69,15 +80,15 @@ const BORDER = 0.48;
 const WIN_EXTRA = new Set(['€', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', 'Ž', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', 'ž', 'Ÿ']);
 
 /**
- * Convert text to WinAnsi-safe text: ₹ → "Rs ", unsupported scripts are dropped
- * (the DOCX export retains them), and exotic dashes/spaces are normalised.
+ * Convert text to drawable text: WinAnsi plus ₹ (drawn with its own glyph). Unsupported scripts are
+ * dropped (the DOCX export retains them; the app warns first) and exotic dashes/spaces are normalised.
  */
 function winAnsiRaw(input: string): string {
   let out = '';
   for (const ch of (input || '').normalize('NFC')) {
     const cp = ch.codePointAt(0)!;
-    if (cp === 0x20b9) {
-      out += 'Rs ';
+    if (ch === RUPEE) {
+      out += ch;
       continue;
     }
     if (cp === 0x00a0 || cp === 0x2007 || cp === 0x202f) {
@@ -256,6 +267,58 @@ function wrapPlain(text: string, bold: boolean, maxWidth: number): string[] {
 interface Fonts {
   regular: PDFFont;
   bold: PDFFont;
+  rupeeRegular: PDFRef;
+  rupeeBold: PDFRef;
+}
+
+/**
+ * A one-glyph Type 3 font holding ₹, so amounts read the same in the PDF as in the Word file.
+ * The ToUnicode map keeps the sign searchable and copyable.
+ */
+function embedRupee(pdf: PDFDocument, bold: boolean): PDFRef {
+  const ctx = pdf.context;
+  const w = bold ? 98 : 66;
+  const glyph = ctx.flateStream(
+    `${RUPEE_UNITS} 0 0 -20 ${RUPEE_UNITS} 740 d1 ${w} w 0 J 1 j ` +
+      '52 683 m 508 683 l S 52 503 m 508 503 l S ' +
+      '52 683 m 190 683 l 318 683 378 607 378 503 c 378 395 306 322 182 322 c 74 322 l 366 6 l S',
+  );
+  const cmap = ctx.flateStream(
+    '/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Rupee def /CMapType 2 def ' +
+      '1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <52> <20B9> endbfchar endcmap end end',
+  );
+  return ctx.register(
+    ctx.obj({
+      Type: 'Font',
+      Subtype: 'Type3',
+      FontBBox: [0, -20, RUPEE_UNITS, 740],
+      FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
+      CharProcs: { rupee: ctx.register(glyph) },
+      Encoding: { Type: 'Encoding', Differences: [0x52, 'rupee'] },
+      FirstChar: 0x52,
+      LastChar: 0x52,
+      Widths: [RUPEE_UNITS],
+      Resources: {},
+      ToUnicode: ctx.register(cmap),
+    }),
+  );
+}
+
+/** Text-showing operators for one run, switching to the ₹ glyph where needed. */
+function showRun(text: string, bold: boolean, size: number, fonts: Fonts) {
+  return text
+    .split(/(₹)/)
+    .filter(Boolean)
+    .flatMap((part) =>
+      part === RUPEE
+        ? [setFontAndSize(bold ? 'F4' : 'F3', size), showText(PDFHexString.of('52'))]
+        : [setFontAndSize(bold ? 'F2' : 'F1', size), showText((bold ? fonts.bold : fonts.regular).encodeText(part))],
+    );
+}
+
+/** Draw a single line of text at a baseline position. */
+function drawPlain(page: PDFPage, text: string, x: number, y: number, bold: boolean, size: number, fonts: Fonts): void {
+  page.pushOperators(beginText(), moveText(x, y), setWordSpacing(0), ...showRun(text, bold, size, fonts), endText());
 }
 
 /**
@@ -306,8 +369,8 @@ function drawJustifiedLine(
     setWordSpacing(gap - SPACE), // Tw adds this to every space glyph
   ];
   for (const c of chunks) {
-    // F1/F2 are registered on every page's font resources in newPage().
-    ops.push(setFontAndSize(c.bold ? 'F2' : 'F1', FONT_SIZE), showText((c.bold ? fonts.bold : fonts.regular).encodeText(c.text)));
+    // F1–F4 are registered on every page's font resources in newPage().
+    ops.push(...showRun(c.text, c.bold, FONT_SIZE, fonts));
   }
   ops.push(endText());
   page.pushOperators(...ops);
@@ -322,25 +385,17 @@ interface Run {
 }
 
 function runsWidth(runs: Run[]): number {
-  return runs.reduce((a, r) => a + arialWidth(winAnsi(r.text), !!r.bold, r.size ?? FONT_SIZE), 0);
+  return runs.reduce((a, r) => a + arialWidth(winAnsiRaw(r.text), !!r.bold, r.size ?? FONT_SIZE), 0);
 }
 
 function drawCenteredRuns(page: PDFPage, runs: Run[], lineTop: number, fonts: Fonts): void {
   const total = runsWidth(runs);
   let cx = (PAGE_W - total) / 2;
   for (const r of runs) {
-    const text = winAnsi(r.text);
+    const text = winAnsiRaw(r.text); // keep the space that follows the superscript ordinal
     const size = r.size ?? FONT_SIZE;
     const w = arialWidth(text, !!r.bold, size);
-    if (text) {
-      page.drawText(text, {
-        x: cx,
-        y: PAGE_H - (lineTop + BASELINE - (r.rise ?? 0)),
-        size,
-        font: r.bold ? fonts.bold : fonts.regular,
-        color: BLACK,
-      });
-    }
+    if (text) drawPlain(page, text, cx, PAGE_H - (lineTop + BASELINE - (r.rise ?? 0)), !!r.bold, size, fonts);
     cx += w;
   }
 }
@@ -368,6 +423,8 @@ export async function renderRodPdf(doc: RodDoc): Promise<Uint8Array> {
   const fonts: Fonts = {
     regular: await pdf.embedFont(StandardFonts.Helvetica),
     bold: await pdf.embedFont(StandardFonts.HelveticaBold),
+    rupeeRegular: embedRupee(pdf, false),
+    rupeeBold: embedRupee(pdf, true),
   };
 
   let page!: PDFPage;
@@ -378,6 +435,8 @@ export async function renderRodPdf(doc: RodDoc): Promise<Uint8Array> {
     // Register stable resource names for the low-level justified text operators.
     page.node.setFontDictionary(PDFName.of('F1'), fonts.regular.ref);
     page.node.setFontDictionary(PDFName.of('F2'), fonts.bold.ref);
+    page.node.setFontDictionary(PDFName.of('F3'), fonts.rupeeRegular);
+    page.node.setFontDictionary(PDFName.of('F4'), fonts.rupeeBold);
     y = TOP;
   };
   const ensure = (h: number) => {
@@ -482,30 +541,23 @@ export async function renderRodPdf(doc: RodDoc): Promise<Uint8Array> {
         const nLines = Math.max(1, ...wrapped.map((w) => w.length));
         const rowH = Math.max(MIN_ROW, nLines * CELL_LINE + ROW_EXTRA);
         const top = y;
-        const blockH = nLines * CELL_LINE;
-        const firstLineTop = top + (rowH - blockH) / 2;
-        const font = boldRow ? fonts.bold : fonts.regular;
 
         wrapped.forEach((linesArr, ci) => {
+          // Each cell is centred vertically in its row, as in the exemplar.
+          const firstLineTop = top + (rowH - linesArr.length * CELL_LINE) / 2;
           linesArr.forEach((line, li) => {
             if (!line) return;
             const lw = arialWidth(line, boldRow, FONT_SIZE);
             // The header row is centred in every column; body rows centre S. No. only.
             const x = ci === 0 || boldRow ? COL_X[ci] + (COL_W[ci] - lw) / 2 : COL_X[ci] + CELL_PAD;
-            page.drawText(line, {
-              x,
-              y: PAGE_H - (firstLineTop + li * CELL_LINE + CELL_BASE),
-              size: FONT_SIZE,
-              font,
-              color: BLACK,
-            });
+            drawPlain(page, line, x, PAGE_H - (firstLineTop + li * CELL_LINE + CELL_BASE), boldRow, FONT_SIZE, fonts);
           });
         });
 
-        // Grid borders: top/bottom horizontals and the three internal verticals.
+        // Grid borders: top and bottom rules, then all four verticals.
         border(COL_X[0] - BORDER / 2, top - BORDER / 2, COL_X[3] + BORDER / 2, top + BORDER / 2);
         border(COL_X[0] - BORDER / 2, top + rowH - BORDER / 2, COL_X[3] + BORDER / 2, top + rowH + BORDER / 2);
-        for (let ci = 0; ci < 3; ci++) {
+        for (let ci = 0; ci <= 3; ci++) {
           border(COL_X[ci] - BORDER / 2, top - BORDER / 2, COL_X[ci] + BORDER / 2, top + rowH + BORDER / 2);
         }
         y = top + rowH;

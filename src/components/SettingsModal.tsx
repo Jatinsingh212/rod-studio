@@ -6,7 +6,6 @@ import { Modal } from './Modal';
 import { IconAlert, IconCheck, IconEye, IconEyeOff, IconInfo, IconRefresh } from './icons';
 
 interface SettingsModalProps {
-  open: boolean;
   settings: AISettings;
   aiStatus: AIStatus | null;
   onClose: () => void;
@@ -21,12 +20,10 @@ function tierClass(tierLabel: string): string {
   return 'tier-varies';
 }
 
-export function SettingsModal({ open, settings, aiStatus, onClose, onSave }: SettingsModalProps) {
+export function SettingsModal({ settings, aiStatus, onClose, onSave }: SettingsModalProps) {
   const [draft, setDraft] = useState<AISettings>({ ...settings });
   const [showKey, setShowKey] = useState(false);
   const [test, setTest] = useState<{ status: 'idle' | 'testing' | 'ok' | 'fail'; msg: string }>({ status: 'idle', msg: '' });
-
-  if (!open) return null;
 
   const meta = PROVIDER_META[draft.provider];
   const isWorkers = draft.provider === 'workers-ai';
@@ -39,9 +36,12 @@ export function SettingsModal({ open, settings, aiStatus, onClose, onSave }: Set
 
   const changeProvider = (provider: ProviderId) => {
     const m = PROVIDER_META[provider];
+    // Each provider keeps its own key, so switching never sends one provider's key to another.
     setDraft((d) => ({
       ...d,
       provider,
+      keys: { ...d.keys, [d.provider]: d.apiKey.trim() },
+      apiKey: d.keys?.[provider] || '',
       model: provider === 'workers-ai' ? '' : m.defaultModel,
       visionModel: provider === 'workers-ai' ? '' : m.defaultVisionModel || '',
     }));
@@ -75,6 +75,7 @@ export function SettingsModal({ open, settings, aiStatus, onClose, onSave }: Set
       model: (draft.model || '').trim(),
       visionModel: (draft.visionModel || '').trim(),
       baseUrl: (draft.baseUrl || '').trim(),
+      keys: { ...draft.keys, [draft.provider]: (draft.apiKey || '').trim() },
     });
   };
 

@@ -31,13 +31,16 @@ export const api = {
     return (await res.json()) as AIStatus;
   },
 
-  async extract(files: File[]): Promise<ExtractResponseFile[]> {
+  /** Extract the text of one file. Files go up one at a time so a large or broken one cannot sink the rest. */
+  async extract(file: File): Promise<ExtractResponseFile> {
     const form = new FormData();
-    for (const f of files) form.append('files', f, f.name);
+    form.append('files', file, file.name);
     const res = await fetch('/api/extract', { method: 'POST', body: form });
     if (!res.ok) throw new ApiError(await readError(res), res.status);
     const data: any = await res.json();
-    return (data?.files || []) as ExtractResponseFile[];
+    const first = data?.files?.[0];
+    if (!first) throw new ApiError('The server returned no text for this file.', 502);
+    return first as ExtractResponseFile;
   },
 
   async exportDoc(kind: 'docx' | 'pdf', doc: RodDoc): Promise<{ blob: Blob; filename: string }> {
@@ -69,14 +72,15 @@ export const api = {
     images?: string[];
     maxTokens?: number;
     temperature?: number;
-  }): Promise<{ text: string; model: string }> {
+  }, signal?: AbortSignal): Promise<{ text: string; model: string; truncated?: boolean }> {
     const res = await fetch('/api/ai/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(req),
+      signal,
     });
     if (!res.ok) throw new ApiError(await readError(res), res.status);
-    return (await res.json()) as { text: string; model: string };
+    return (await res.json()) as { text: string; model: string; truncated?: boolean };
   },
 };
 

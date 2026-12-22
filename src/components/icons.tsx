@@ -178,6 +178,38 @@ export const IconInfo = (p: IconProps) => (
   </Svg>
 );
 
+export const IconFolder = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3 7a2 2 0 012-2h4l2 2.5h8a2 2 0 012 2V17a2 2 0 01-2 2H5a2 2 0 01-2-2z" />
+  </Svg>
+);
+
+export const IconUndo = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M8 5L4 9l4 4" />
+    <path d="M4 9h10a5.5 5.5 0 010 11h-3" />
+  </Svg>
+);
+
+export const IconRedo = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M16 5l4 4-4 4" />
+    <path d="M20 9H10a5.5 5.5 0 000 11h3" />
+  </Svg>
+);
+
+export const IconBold = (p: IconProps) => (
+  <Svg {...p} strokeWidth={2.2}>
+    <path d="M7 5h6a3.5 3.5 0 010 7H7zM7 12h7a3.5 3.5 0 010 7H7z" />
+  </Svg>
+);
+
+export const IconChevron = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M7 10l5 5 5-5" />
+  </Svg>
+);
+
 export const IconRefresh = (p: IconProps) => (
   <Svg {...p}>
     <path d="M20 11a8 8 0 10-2.3 5.7" />

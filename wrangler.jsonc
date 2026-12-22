@@ -13,6 +13,10 @@
   "ai": {
     "binding": "AI"
   },
+  // Built-in AI is billed to this account, so cap how fast one visitor can use it.
+  "ratelimits": [
+    { "name": "AI_RATE_LIMITER", "namespace_id": "2027", "simple": { "limit": 30, "period": 60 } }
+  ],
   "observability": {
     "enabled": true
   }

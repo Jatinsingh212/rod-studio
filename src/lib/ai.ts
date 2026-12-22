@@ -3,6 +3,7 @@ import type {
   AISettings,
   MeetingDetails,
   Participant,
+  ProviderId,
   RodDoc,
   RodHeader,
   RodParagraph,
@@ -11,13 +12,14 @@ import type {
 import { PROVIDER_META } from '../../shared/types';
 import {
   formatBodyDate,
-  formatHeaderDate,
   headerFromDetails,
   normalizeRod,
+  romanLower,
   uid,
 } from '../../shared/format';
 import { buildSystemPrompt } from '../../shared/styleGuide';
-import { callModel, effectiveModel, providerReady } from './providers';
+import { clipMiddle, planCoverage, stripMarkers, type Coverage } from '../../shared/sources';
+import { callModel, effectiveModel, providerReady, type CallOptions, type CallResult } from './providers';
 
 /* ------------------------------------------------------------------ JSON helpers */
 
@@ -63,34 +65,34 @@ function describeSource(s: SourceItem): string {
   return bits.join(' · ');
 }
 
-export interface SourceBudget {
-  /** Total characters of source text sent to the model. */
-  total: number;
-  /** Maximum characters taken from any single source. */
-  perSource: number;
-}
-
-const DEFAULT_BUDGET: SourceBudget = { total: 70000, perSource: 18000 };
-/** Groq's free tier allows ~8K tokens per minute, so trim sources and skip the long exemplar there. */
-const GROQ_BUDGET: SourceBudget = { total: 12000, perSource: 6000 };
+/**
+ * Characters of source text each provider can take alongside the prompt and a full draft.
+ * Workers AI (GPT-OSS 120B) has a 128K-token window; Groq's free tier allows ~8K tokens a minute.
+ */
+const SOURCE_BUDGET: Record<ProviderId, number> = {
+  'workers-ai': 160_000,
+  groq: 12_000,
+  gemini: 400_000,
+  openai: 400_000,
+  anthropic: 400_000,
+  openrouter: 400_000,
+  custom: 70_000,
+};
 const GROQ_MAX_TOKENS = 3200;
 
-function clipSources(sources: SourceItem[], budget: SourceBudget = DEFAULT_BUDGET): { name: string; meta: string; text: string }[] {
-  let remaining = budget.total;
-  return sources.map((s) => {
-    const max = Math.min(budget.perSource, Math.max(0, remaining));
-    const full = s.text.trim();
-    const out = full.length > max ? `${full.slice(0, max)}\n[... truncated ...]` : full;
-    remaining -= Math.min(full.length, max);
-    return { name: s.name, meta: describeSource(s), text: out };
-  });
+/** What the chosen provider will actually read, source by source. */
+export function sourceCoverage(sources: SourceItem[], provider: ProviderId): Coverage[] {
+  return planCoverage(
+    sources.filter((s) => s.text.trim()),
+    SOURCE_BUDGET[provider],
+  );
 }
 
 export function buildUserPrompt(
   details: MeetingDetails,
   sources: SourceItem[],
   instructions?: string,
-  budget: SourceBudget = DEFAULT_BUDGET,
+  provider: ProviderId = 'workers-ai',
 ): string {
   const h = headerFromDetails(details);
   const lines: string[] = [];
@@ -114,8 +116,9 @@ export function buildUserPrompt(
     lines.push('', 'ADDITIONAL INSTRUCTIONS', extra);
   }
   lines.push('', `SOURCE MATERIAL (${sources.length} source${sources.length === 1 ? '' : 's'})`);
-  clipSources(sources, budget).forEach((s, i) => {
-    lines.push('', `--- SOURCE ${i + 1}: ${s.name} (${s.meta}) ---`, s.text);
+  const plan = planCoverage(sources, SOURCE_BUDGET[provider]);
+  sources.forEach((s, i) => {
+    lines.push('', `--- SOURCE ${i + 1}: ${s.name} (${describeSource(s)}) ---`, clipMiddle(s.text.trim(), plan[i].used));
   });
   lines.push(
     '',
@@ -141,6 +144,7 @@ function finalizeRod(
   generatedBy: string,
   model: string | undefined,
   sources: SourceItem[],
+  trimmed: Coverage[] = [],
 ): RodDoc {
   const preferred = headerFromDetails(details);
   const doc = normalizeRod(raw, preferred);
@@ -154,11 +158,33 @@ function finalizeRod(
       model,
       sources: sources.map((s) => s.name),
       createdAt: new Date().toISOString(),
+      ...(trimmed.length ? { trimmed } : {}),
     },
   };
 }
 
 /* ------------------------------------------------------------------ generation */
+
+/** Ask for JSON and, if the reply cannot be parsed, ask once more before giving up. */
+async function callForJson(
+  settings: AISettings,
+  aiStatus: AIStatus | null,
+  opts: CallOptions,
+  onRetry?: () => void,
+): Promise<{ parsed: any; res: CallResult }> {
+  const res = await callModel(settings, aiStatus, { ...opts, json: true });
+  try {
+    return { parsed: parseJsonLoose(res.text), res };
+  } catch {
+    onRetry?.();
+    const again = await callModel(settings, aiStatus, {
+      ...opts,
+      json: true,
+      user: `${opts.user}\n\nIMPORTANT: your previous reply was not valid JSON. Reply with one complete, valid JSON object and nothing else.`,
+    });
+    return { parsed: parseJsonLoose(again.text), res: again };
+  }
+}
 
 export interface GenerateOptions {
   details: MeetingDetails;
@@ -167,6 +193,7 @@ export interface GenerateOptions {
   settings: AISettings;
   aiStatus: AIStatus | null;
   forceOffline?: boolean;
+  signal?: AbortSignal;
   onProgress?: (message: string) => void;
 }
 
@@ -195,16 +222,21 @@ export async function generateRod(opts: GenerateOptions): Promise<GenerateResult
   const model = effectiveModel(opts.settings, opts.aiStatus, false);
   const isGroq = opts.settings.provider === 'groq';
   opts.onProgress?.(`Sending ${usable.length} source${usable.length === 1 ? '' : 's'} to ${providerLabel} (${model})…`);
-  const res = await callModel(opts.settings, opts.aiStatus, {
-    system: buildSystemPrompt(!isGroq),
-    user: buildUserPrompt(opts.details, usable, opts.instructions, isGroq ? GROQ_BUDGET : DEFAULT_BUDGET),
-    json: true,
-    temperature: 0.2,
-    maxTokens: isGroq ? GROQ_MAX_TOKENS : 12288,
-  });
+  const { parsed, res } = await callForJson(
+    opts.settings,
+    opts.aiStatus,
+    {
+      system: buildSystemPrompt(!isGroq),
+      user: buildUserPrompt(opts.details, usable, opts.instructions, opts.settings.provider),
+      temperature: 0.2,
+      maxTokens: isGroq ? GROQ_MAX_TOKENS : 12288,
+      signal: opts.signal,
+    },
+    () => opts.onProgress?.('The reply was malformed — asking the model once more…'),
+  );
   opts.onProgress?.('Structuring the draft into the RoD format…');
-  const parsed = parseJsonLoose(res.text);
-  const doc = finalizeRod(parsed, opts.details, 'ai', res.model || model, usable);
+  const trimmed = sourceCoverage(usable, opts.settings.provider).filter((c) => c.used < c.total);
+  const doc = finalizeRod(parsed, opts.details, 'ai', res.model || model, usable, trimmed);
   if (!doc.paragraphs.length) {
     throw new Error('The model returned an empty RoD. Try again, or use “Compose offline”.');
   }
@@ -218,6 +250,7 @@ export interface RefineOptions {
   instruction: string;
   settings: AISettings;
   aiStatus: AIStatus | null;
+  signal?: AbortSignal;
   onProgress?: (message: string) => void;
 }
 
@@ -237,14 +270,13 @@ export async function refineRod(opts: RefineOptions): Promise<{ doc: RodDoc; mod
     participants: opts.doc.participants.map((p) => ({ name: p.name, designation: p.designation })),
   };
   opts.onProgress?.(`Asking ${PROVIDER_META[opts.settings.provider].label} to revise the RoD…`);
-  const res = await callModel(opts.settings, opts.aiStatus, {
+  const { parsed, res } = await callForJson(opts.settings, opts.aiStatus, {
     system: REFINE_SYSTEM,
     user: `REQUESTED REVISION:\n${instruction}\n\nCURRENT ROD JSON:\n${JSON.stringify(current, null, 1)}\n\nReturn the complete revised RoD JSON object only.`,
-    json: true,
     temperature: 0.2,
     maxTokens: opts.settings.provider === 'groq' ? GROQ_MAX_TOKENS : 12288,
+    signal: opts.signal,
   });
-  const parsed = parseJsonLoose(res.text);
   const normalized = normalizeRod(parsed, opts.doc.header);
   const doc: RodDoc = {
     header: overlayHeader(normalized.header, opts.doc.header),
@@ -312,20 +344,32 @@ function formalizeSentence(sentence: string): string {
   return s;
 }
 
+/** First word of a designation, used where a PDF table row has lost its column boundary. */
+const DESIGNATION_START =
+  /\s(?=(?:Joint|Under|Deputy|Assistant|Additional|Special|Senior|Chief|Principal|Executive|Managing|General|Regional|Secretary|Director|President|Vice|Chair\w*|Member|Advisor|Adviser|Consultant|Manager|Officer|Head|Partner|Associate|Representative|CEO|MD|[A-Z]{3,})\b)/;
+
+function splitNameDesignation(rest: string): { name: string; designation: string } {
+  const at = DESIGNATION_START.exec(rest);
+  return at ? { name: rest.slice(0, at.index).trim(), designation: rest.slice(at.index).trim() } : { name: rest.trim(), designation: '' };
+}
+
+/** Join a wrapped line to the text before it, closing up words the layout broke at a hyphen. */
+function joinWrapped(before: string, line: string): string {
+  return cleanInline(/[A-Za-z]-$/.test(before) ? `${before}${line}` : `${before} ${line}`);
+}
+
 /** Try to read an existing RoD (house format or plain text) out of a source. */
 export function parseExistingRod(text: string): RodDoc | null {
-  const src = (text || '').replace(/\r\n/g, '\n');
+  const src = stripMarkers((text || '').replace(/\r\n/g, '\n'));
   if (!/\*{5,}/.test(src) && !/List of Participants/i.test(src)) return null;
-  const lines = src.split('\n');
   const headerLines: string[] = [];
   const paragraphs: RodParagraph[] = [];
   const participants: Participant[] = [];
   let section: 'header' | 'body' | 'table' = 'header';
   let cur: RodParagraph | null = null;
-  let expectingSubs = false;
 
-  for (const raw of lines) {
-    const line = raw.replace(/\s+$/, '').trim();
+  for (const raw of src.split('\n')) {
+    const line = raw.trim();
     if (!line) continue;
     if (/^\*{5,}$/.test(line) || /^List of Participants\b/i.test(line)) {
       section = 'table';
@@ -338,33 +382,40 @@ export function parseExistingRod(text: string): RodDoc | null {
       continue;
     }
     if (section === 'body') {
-      const sub = ROMAN_LINE_RE.exec(line);
+      // Only the next number in sequence starts a paragraph: a wrapped line may begin "16 January 2027".
       const num = /^(\d{1,2})[.)]?\s+(.+)$/.exec(line);
-      if (sub && cur && expectingSubs && !num) {
-        (cur.subItems ||= []).push(cleanInline(sub[2]));
-        continue;
-      }
-      if (num) {
+      if (num && Number(num[1]) === paragraphs.length + 1) {
         cur = { id: uid('p'), text: cleanInline(num[2]) };
         paragraphs.push(cur);
-        expectingSubs = /:\s*$/.test(cur.text);
         continue;
       }
-      if (cur) {
-        cur.text = cleanInline(`${cur.text} ${line}`);
-        expectingSubs = /:\s*$/.test(cur.text);
+      if (!cur) continue;
+      const sub = ROMAN_LINE_RE.exec(line);
+      const nextRoman = romanLower((cur.subItems?.length ?? 0) + 1);
+      if (sub && sub[1].toLowerCase() === nextRoman && (cur.subItems || /:$/.test(cur.text))) {
+        (cur.subItems ||= []).push(cleanInline(sub[2]));
+      } else if (cur.subItems) {
+        const last = cur.subItems.length - 1;
+        cur.subItems[last] = joinWrapped(cur.subItems[last], line);
+      } else {
+        cur.text = joinWrapped(cur.text, line);
       }
       continue;
     }
     // participants table
+    if (/^S\.?\s*No\b/i.test(line)) continue;
     const parts = line
       .split(/\s*\|\s*|\t+|\s{3,}/)
       .map((p) => p.trim())
       .filter(Boolean);
-    if (parts.length >= 3 && /^\d+$/.test(parts[0])) {
+    const row = /^(\d{1,3})[.)]?\s+(.+)$/.exec(line);
+    if (parts.length >= 2 && /^\d+$/.test(parts[0])) {
       participants.push({ sno: participants.length + 1, name: parts[1], designation: parts.slice(2).join(', ') });
-    } else if (parts.length === 2 && /^\d+$/.test(parts[0])) {
-      participants.push({ sno: participants.length + 1, name: parts[1], designation: '' });
+    } else if (row && Number(row[1]) === participants.length + 1) {
+      participants.push({ sno: participants.length + 1, ...splitNameDesignation(row[2]) });
+    } else if (participants.length) {
+      const last = participants[participants.length - 1];
+      last.designation = joinWrapped(last.designation, line);
     }
   }
   if (paragraphs.length < 2) return null;
@@ -426,6 +477,8 @@ function extractParticipants(sources: SourceItem[], details: MeetingDetails): Pa
   return found.map((p, i) => ({ ...p, sno: i + 1 }));
 }
 
+const OFFLINE_MAX_PARAS = 24;
+
 /**
  * Deterministic, no-AI fallback: reformat an existing RoD found in the sources, or turn
  * notes/transcripts into a plain draft that the user can then edit.
@@ -446,7 +499,7 @@ export function composeOfflineRod(details: MeetingDetails, sources: SourceItem[]
           generatedBy: 'offline',
           sources: usable.map((x) => x.name),
           createdAt: new Date().toISOString(),
-          notes: 'Reformatted from an existing RoD found in the sources. Configure an AI provider to redraft content.',
+          notes: `Reformatted from the existing RoD in “${s.name}”. Other sources were not used.`,
         },
       };
     }
@@ -466,7 +519,7 @@ export function composeOfflineRod(details: MeetingDetails, sources: SourceItem[]
   const sentences: string[] = [];
   const seen = new Set<string>();
   for (const s of usable) {
-    for (const rawLine of s.text.replace(/\r\n/g, '\n').split('\n')) {
+    for (const rawLine of stripMarkers(s.text.replace(/\r\n/g, '\n')).split('\n')) {
       const line = rawLine.trim();
       if (!line || line.length < 4) continue;
       if (/^\*{5,}$/.test(line) || /^List of Participants\b/i.test(line)) continue;
@@ -485,6 +538,7 @@ export function composeOfflineRod(details: MeetingDetails, sources: SourceItem[]
     }
   }
 
+  let kept = 0;
   let bucket: string[] = [];
   let bucketLen = 0;
   const flush = () => {
@@ -494,7 +548,8 @@ export function composeOfflineRod(details: MeetingDetails, sources: SourceItem[]
     bucketLen = 0;
   };
   for (const sent of sentences) {
-    if (paragraphs.length >= 12) break;
+    if (paragraphs.length >= OFFLINE_MAX_PARAS) break;
+    kept++;
     if (bucket.length >= 2 && bucketLen + sent.length > 560) flush();
     bucket.push(sent);
     bucketLen += sent.length + 1;
@@ -522,7 +577,10 @@ export function composeOfflineRod(details: MeetingDetails, sources: SourceItem[]
       generatedBy: 'offline',
       sources: usable.map((x) => x.name),
       createdAt: new Date().toISOString(),
-      notes: 'Plain draft composed without AI. Review, tighten wording and add **bold** key-topic phrases before export.',
+      notes:
+        kept < sentences.length
+          ? `Composed without AI: only the first ${kept} of ${sentences.length} points fit. Trim the sources or draft with AI to cover the rest.`
+          : 'Composed without AI from your notes. Tighten the wording and bold the key topics before export.',
     },
   };
 }
@@ -534,9 +592,4 @@ export function activeAiLabel(settings: AISettings, aiStatus: AIStatus | null): 
   if (ready.ok) return { label: short, tone: 'ok' };
   if (settings.provider === 'workers-ai') return { label: 'Offline composer', tone: 'off' };
   return { label: `${short} — key needed`, tone: 'warn' };
-}
-
-/** Default date header helper used by sample + reset flows. */
-export function headerDateFor(iso: string): string {
-  return formatHeaderDate(iso);
 }

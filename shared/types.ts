@@ -39,6 +39,8 @@ export interface RodDoc {
     sources?: string[];
     createdAt?: string;
     notes?: string;
+    /** Sources that were too long to send in full when the draft was generated. */
+    trimmed?: { name: string; used: number; total: number }[];
   };
 }
 
@@ -70,11 +72,11 @@ export interface SourceItem {
   slides?: number;
   /** True when the server could not extract a text layer (scanned PDF) */
   needsOcr?: boolean;
-  /** Data URL for image sources (kept client-side only) */
+  /** Object URL for image sources (kept client-side only) */
   previewUrl?: string;
-  /** Original File object (not persisted) */
-  file?: File;
-  status: 'ready' | 'needs-ocr' | 'transcribing' | 'error' | 'empty';
+  /** Original file; images and scanned PDFs are also kept in this browser's IndexedDB. */
+  file?: Blob;
+  status: 'reading' | 'ready' | 'needs-ocr' | 'error' | 'empty';
   error?: string;
   /** True when the source was produced by pasting text */
   pasted?: boolean;
@@ -99,6 +101,8 @@ export interface AISettings {
   model: string;
   baseUrl?: string;
   visionModel?: string;
+  /** Saved key per provider, so a key is never sent to a provider it does not belong to. */
+  keys?: Partial<Record<ProviderId, string>>;
 }
 
 export interface ChatMessage {
@@ -122,6 +126,9 @@ export const WORKERS_AI_TEXT_MODEL = '@cf/openai/gpt-oss-120b';
 export const WORKERS_AI_VISION_MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct';
 export const GROQ_TEXT_MODEL = 'openai/gpt-oss-120b';
 export const GROQ_VISION_MODEL = 'qwen/qwen3.8-27b';
+
+/** Former defaults that providers have retired (or are about to). Saved settings fall back to the current default. */
+export const RETIRED_MODELS = new Set(['claude-sonnet-4-5', 'gpt-4.1-mini']);
 
 export const PROVIDER_META: Record<
   ProviderId,
@@ -178,8 +185,8 @@ export const PROVIDER_META: Record<
   openai: {
     label: 'OpenAI',
     shortLabel: 'OpenAI',
-    defaultModel: 'gpt-4.1-mini',
-    defaultVisionModel: 'gpt-4.1-mini',
+    defaultModel: 'gpt-6-luna',
+    defaultVisionModel: 'gpt-6-luna',
     keyHint: 'platform.openai.com/api-keys.',
     keyPlaceholder: 'sk-…',
     tierLabel: 'paid',
@@ -189,8 +196,8 @@ export const PROVIDER_META: Record<
   anthropic: {
     label: 'Anthropic Claude',
     shortLabel: 'Claude',
-    defaultModel: 'claude-sonnet-4-5',
-    defaultVisionModel: 'claude-sonnet-4-5',
+    defaultModel: 'claude-sonnet-5-6',
+    defaultVisionModel: 'claude-sonnet-5-6',
     keyHint: 'console.anthropic.com → API keys.',
     keyPlaceholder: 'sk-ant-…',
     tierLabel: 'paid',

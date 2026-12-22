@@ -1,10 +1,9 @@
 /**
  * Verify a deployed ROD Studio instance end-to-end.
- *   npx tsx scripts/verify-live.ts https://rod-studio.ir-module.workers.dev [--ai]
- * Checks: SPA, health, AI status, PDF extraction, DOCX/PDF export (and optionally a tiny AI chat).
+ *   npm run verify -- https://rod-studio.ir-module.workers.dev [--ai]
+ * Checks: SPA, security and cache headers, health, AI status, cross-site protection, extraction,
+ * DOCX/PDF export (and optionally a tiny AI chat).
  */
-import fs from 'node:fs';
-import path from 'node:path';
 import { EXEMPLAR_ROD } from '../shared/exemplar';
 import { normalizeRod } from '../shared/format';
 
@@ -30,24 +29,24 @@ async function main() {
   const deepHtml = await deep.text();
   check('SPA fallback', deep.ok && deepHtml.includes('id="root"'), `HTTP ${deep.status}`);
 
+  check('Security headers', /default-src 'self'/.test(home.headers.get('content-security-policy') || ''), 'Content-Security-Policy');
+  const script = /src="(\/assets\/[^"]+\.js)"/.exec(html)?.[1];
+  const asset = script ? await fetch(`${base}${script}`) : null;
+  check('Hashed assets are cached', /immutable/.test(asset?.headers.get('cache-control') || ''), asset?.headers.get('cache-control') || 'no script found');
+
   // 2. Health + AI status
   const health: any = await (await fetch(`${base}/api/health`)).json();
   check('GET /api/health', health?.ok === true, `runtime=${health?.runtime}`);
   const status: any = await (await fetch(`${base}/api/ai/status`)).json();
   check('GET /api/ai/status', typeof status?.workersAI === 'boolean', `workersAI=${status?.workersAI}, text=${status?.defaultTextModel}`);
 
-  // 3. Extraction (exemplar PDF)
-  const exemplarPdf = path.resolve('..', 'RoD - India Sports Expo - Event Planning and Execution Committee Meeting_9853.pdf');
-  if (fs.existsSync(exemplarPdf)) {
-    const form = new FormData();
-    form.append('files', new Blob([fs.readFileSync(exemplarPdf)], { type: 'application/pdf' }), path.basename(exemplarPdf));
-    const t0 = Date.now();
-    const ex: any = await (await fetch(`${base}/api/extract`, { method: 'POST', body: form })).json();
-    const f = ex?.files?.[0];
-    check('POST /api/extract (PDF)', !!f && f.chars > 5000 && f.pages === 3, `chars=${f?.chars}, pages=${f?.pages}, needsOcr=${f?.needsOcr}, ${Date.now() - t0} ms`);
-  } else {
-    console.log('SKIP  extract — exemplar PDF not found at', exemplarPdf);
-  }
+  // 3. Other websites must not be able to use the API
+  const foreign = await fetch(`${base}/api/ai/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://example.com' },
+    body: '{}',
+  });
+  check('Cross-site requests refused', foreign.status === 403, `HTTP ${foreign.status}`);
 
   // 4. Exports
   const doc = normalizeRod(JSON.parse(JSON.stringify(EXEMPLAR_ROD)));
@@ -74,7 +73,15 @@ async function main() {
   const docx = Buffer.from(await docxRes.arrayBuffer());
   check('POST /api/export/docx', docxRes.ok && docx.subarray(0, 2).toString() === 'PK', `${docx.length} bytes`);
 
-  // 5. Optional tiny AI chat
+  // 5. Extraction, using the PDF just produced
+  const form = new FormData();
+  form.append('files', new Blob([pdf], { type: 'application/pdf' }), 'exemplar.pdf');
+  const t1 = Date.now();
+  const ex: any = await (await fetch(`${base}/api/extract`, { method: 'POST', body: form })).json();
+  const f = ex?.files?.[0];
+  check('POST /api/extract', !!f && f.chars > 5000 && f.pages === 3, `chars=${f?.chars}, pages=${f?.pages}, ${Date.now() - t1} ms`);
+
+  // 6. Optional tiny AI chat
   if (withAi) {
     const t0 = Date.now();
     const chatRes = await fetch(`${base}/api/ai/chat`, {

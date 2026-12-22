@@ -1,33 +1,37 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AIStatus, AISettings, MeetingDetails, RodDoc, SourceItem } from '../../shared/types';
 import { PROVIDER_META } from '../../shared/types';
 import { formatHeaderDate } from '../../shared/format';
-import { generateRod } from '../lib/ai';
-import { effectiveModel, providerReady } from '../lib/providers';
+import { conflictingDates } from '../../shared/review';
+import { generateRod, sourceCoverage } from '../lib/ai';
+import { effectiveModel, isAbort, providerReady } from '../lib/providers';
 import { Modal } from './Modal';
 import { IconAlert, IconInfo } from './icons';
 
 interface GenerateModalProps {
-  open: boolean;
   details: MeetingDetails;
   sources: SourceItem[];
   settings: AISettings;
   aiStatus: AIStatus | null;
-  doc: RodDoc;
+  hasDraft: boolean;
   onClose: () => void;
   onOpenSettings: () => void;
+  /** Correct the meeting date without leaving the dialog. */
+  onUseDate: (iso: string) => void;
+  onEditDetails: () => void;
   onGenerated: (doc: RodDoc, info: { generatedBy: 'ai' | 'offline'; model?: string }) => void;
 }
 
 export function GenerateModal({
-  open,
   details,
   sources,
   settings,
   aiStatus,
-  doc,
+  hasDraft,
   onClose,
   onOpenSettings,
+  onUseDate,
+  onEditDetails,
   onGenerated,
 }: GenerateModalProps) {
   const [instructions, setInstructions] = useState(details.extraInstructions || '');
@@ -40,15 +44,28 @@ export function GenerateModal({
   const ready = providerReady(settings, aiStatus);
   const model = effectiveModel(settings, aiStatus, false);
   const providerLabel = PROVIDER_META[settings.provider].shortLabel;
-  const hasDraft = doc.paragraphs.some((p) => p.text.trim() || (p.subItems || []).some((s) => s.trim()));
-  const dateLabel = formatHeaderDate(details.dateISO) || details.dateISO;
+  const trimmed = useMemo(() => sourceCoverage(usable, settings.provider).filter((c) => c.used < c.total), [usable, settings.provider]);
+  const untranscribed = sources.filter((s) => !s.text.trim() && (s.kind === 'image' || s.needsOcr)).length;
+  const otherDates = useMemo(() => conflictingDates(details.dateISO, usable), [details.dateISO, usable]);
+  const abort = useRef<AbortController | null>(null);
+  const [seconds, setSeconds] = useState(0);
 
-  if (!open) return null;
+  useEffect(() => () => abort.current?.abort(), []);
+  useEffect(() => {
+    if (!running) return;
+    setSeconds(0);
+    const started = Date.now(); // background tabs run timers late, so measure rather than count
+    const t = window.setInterval(() => setSeconds(Math.round((Date.now() - started) / 1000)), 1000);
+    return () => window.clearInterval(t);
+  }, [running]);
+  const dateLabel = formatHeaderDate(details.dateISO) || details.dateISO;
 
   const run = async (forceOffline: boolean) => {
     if (running) return;
     setError('');
     setRunning(forceOffline ? 'offline' : 'ai');
+    const ctl = new AbortController();
+    abort.current = ctl;
     setProgress(forceOffline ? 'Composing from your sources…' : 'Preparing the request…');
     try {
       const res = await generateRod({
@@ -58,11 +75,12 @@ export function GenerateModal({
         settings,
         aiStatus,
         forceOffline,
+        signal: ctl.signal,
         onProgress: setProgress,
       });
       onGenerated(res.doc, { generatedBy: res.generatedBy, model: res.model });
     } catch (e: any) {
-      setError(e?.message || 'Drafting failed.');
+      if (!isAbort(e)) setError(e?.message || 'Drafting failed.');
       setRunning(null);
     }
   };
@@ -75,8 +93,8 @@ export function GenerateModal({
       busy={!!running}
       footer={
         <>
-          <button type="button" className="btn btn-ghost" onClick={onClose} disabled={!!running}>
-            Cancel
+          <button type="button" className="btn btn-ghost" onClick={() => (running ? abort.current?.abort() : onClose())}>
+            {running ? 'Stop' : 'Cancel'}
           </button>
           <div className="grow" />
           <button
@@ -127,6 +145,37 @@ export function GenerateModal({
         </div>
       </dl>
 
+      {otherDates.length > 0 && (
+        <div className="note note-warn" role="alert">
+          <IconAlert size={15} />
+          <div>
+            <strong>Check the meeting date.</strong> Meeting details say {dateLabel}, but your sources say{' '}
+            {otherDates.slice(0, 3).map(formatHeaderDate).join(' or ')}. The draft will use the date in Meeting details.
+            <div className="note-actions">
+              {otherDates.slice(0, 3).map((d) => (
+                <button type="button" key={d} className="btn btn-secondary btn-sm" onClick={() => onUseDate(d)} disabled={!!running}>
+                  Use {formatHeaderDate(d)}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {!details.committee.trim() && (
+        <div className="note note-warn">
+          <IconInfo size={15} />
+          <div>
+            No committee name yet, so the draft will only say “Committee Meeting”.
+            <div className="note-actions">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={onEditDetails} disabled={!!running}>
+                Edit meeting details
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {usable.length === 0 && (
         <div className="note note-warn">
           <IconAlert size={15} />
@@ -148,12 +197,30 @@ export function GenerateModal({
         </div>
       )}
 
-      {usable.length > 0 && ready.ok && settings.provider === 'groq' && (
-        <div className="note note-muted">
-          <IconInfo size={15} />
+      {ready.ok && trimmed.length > 0 && (
+        <div className="note note-warn">
+          <IconAlert size={15} />
           <div>
-            Groq&apos;s free tier allows 8,000 tokens per minute. Sources are trimmed to about 12,000 characters and the
-            long exemplar is omitted to fit the limit.
+            <strong>{providerLabel} cannot read everything in one go.</strong> The middle of{' '}
+            {trimmed.length === 1 ? 'this source' : 'these sources'} will be left out:
+            <ul className="trim-list">
+              {trimmed.map((c, i) => (
+                <li key={i}>
+                  {c.name} — {Math.round((c.used / c.total) * 100)}% read
+                </li>
+              ))}
+            </ul>
+            Trim what is not needed in Sources, or choose a provider with a larger limit in Settings.
+          </div>
+        </div>
+      )}
+
+      {untranscribed > 0 && usable.length > 0 && (
+        <div className="note note-warn">
+          <IconAlert size={15} />
+          <div>
+            {untranscribed} photo{untranscribed === 1 ? ' or scan has' : 's or scans have'} not been transcribed, so the draft will not cover{' '}
+            {untranscribed === 1 ? 'it' : 'them'}.
           </div>
         </div>
       )}
@@ -161,7 +228,7 @@ export function GenerateModal({
       {hasDraft && (
         <div className="note note-muted">
           <IconInfo size={15} />
-          <div>This replaces the current draft. Meeting details and sources are kept.</div>
+          <div>This replaces the current draft. You can undo it afterwards.</div>
         </div>
       )}
 
@@ -190,7 +257,11 @@ export function GenerateModal({
           <div className="progress-track">
             <span />
           </div>
-          {running === 'ai' && <p className="progress-hint">Usually 20–90 seconds, depending on the model and source length.</p>}
+          {running === 'ai' && (
+            <p className="progress-hint">
+              {seconds} s so far. Usually 20–90 seconds, depending on the model and source length.
+            </p>
+          )}
         </div>
       )}
 
