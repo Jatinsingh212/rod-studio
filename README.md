@@ -187,9 +187,22 @@ npm run deploy            # vite build && wrangler deploy
 ### GitHub
 
 The source lives at https://github.com/Jatinsingh212/rod-studio. Pushing to `main` runs
-`.github/workflows/ci.yml` (TypeScript check, production build, smoke test). To publish a change
-live, run `npm run deploy` from a machine logged in to Wrangler — or connect the repository to
-Cloudflare Workers Builds and use `npm run deploy` as the deploy command.
+`.github/workflows/ci.yml` (TypeScript check, production build, smoke test).
+
+Push-to-deploy works in either of two ways — pick one:
+
+1. **GitHub Actions (already wired)** — create a Cloudflare API token from the **Edit Cloudflare
+   Workers** template (`dash.cloudflare.com` → My Profile → API Tokens → Create Token) and add it as
+   a repository secret named `CLOUDFLARE_API_TOKEN` (repo → Settings → Secrets and variables →
+   Actions). `.github/workflows/deploy.yml` then builds and runs `wrangler deploy` on every push to
+   `main`. Until the secret exists, the deploy job skips itself with a notice.
+2. **Cloudflare Workers Builds (native, no secret)** — in the Cloudflare dashboard go to
+   **Workers & Pages → rod-studio → Settings → Builds → Connect**, choose GitHub and authorize the
+   Cloudflare GitHub App for `Jatinsingh212/rod-studio`. Build command `npm run build`, deploy
+   command `npx wrangler deploy`, production branch `main`. If you use this, delete
+   `.github/workflows/deploy.yml` (or leave the secret unset) so the Worker is not deployed twice.
+
+You can always deploy manually with `npm run deploy` from a machine logged in to Wrangler.
 
 ---
 
