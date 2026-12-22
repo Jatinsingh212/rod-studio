@@ -41,7 +41,8 @@ export function formatBodyDate(iso: string): string {
 export function parseDisplayDate(text: string): string {
   const m = /(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+),?\s+(\d{4})/.exec(text || '');
   if (!m) return '';
-  const idx = MONTHS.findIndex((x) => x.toLowerCase() === m[2].toLowerCase().slice(0, 3));
+  const key = m[2].toLowerCase();
+  const idx = key.length < 3 ? -1 : MONTHS.findIndex((x) => x.toLowerCase().startsWith(key.replace(/^sept$/, 'sep')));
   if (idx < 0) return '';
   return `${m[3]}-${String(idx + 1).padStart(2, '0')}-${m[1].padStart(2, '0')}`;
 }

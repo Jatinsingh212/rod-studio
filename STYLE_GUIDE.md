@@ -192,16 +192,19 @@ reference document (3 pages, table starting on page 3).
 
 1. **Drafting** sends the exemplar text, the rules above and your sources to the chosen model and
    asks for a JSON object: `{ header, paragraphs[{ text, subItems? }], participants[{ name, designation }] }`.
-   On Groq's free tier (8K tokens per minute), the exemplar is dropped from the prompt and sources
-   are trimmed to 6,000 characters each (12,000 total), so the rules above carry the format.
+   On Groq's free tier (8K tokens per minute), the exemplar is dropped from the prompt and all sources
+   share 12,000 characters, so the rules above carry the format.
 2. **Normalising** (`shared/format.ts`) repairs loose model output: strips stray list markers, attaches
    roman sub-items to a preceding lead-in ending in ":", renumbers participants, and overlays the
    meeting details you entered.
 3. **Refining** sends the current JSON with a revision instruction and preserves every fact, figure,
-   name and paragraph order unless the instruction says otherwise.
+   name and paragraph order unless the instruction says otherwise. You approve each change before it
+   is applied, and a warning lists any figure that would be lost.
 4. **Offline compose** works without any AI: if a source already contains a RoD (divider or
    "List of Participants"), it is reformatted into the house structure; otherwise notes and transcripts
    are cleaned and grouped into plain paragraphs for you to edit.
-5. **Export** renders the same `RodDoc` to a measured PDF (Arial-metric Helvetica, exact leading,
+5. **Reviewing** (`shared/review.ts`) lists figures, names and meeting dates that cannot be traced to the
+   sources, and departures from this guide. It never changes the text.
+6. **Export** renders the same `RodDoc` to a measured PDF (Arial-metric Helvetica, exact leading,
    table geometry) and to Word (Arial 12 pt, superscript date ordinal, table borders), plus a
    plain-text copy and browser print.

@@ -1,12 +1,13 @@
-import { BrandMark, IconBook, IconSettings } from './icons';
+import { BrandMark, IconBook, IconFolder, IconSettings } from './icons';
 
 interface TopBarProps {
   aiLabel: { label: string; tone: 'ok' | 'warn' | 'off' };
+  onOpenMeetings: () => void;
   onOpenSettings: () => void;
   onOpenStyle: () => void;
 }
 
-export function TopBar({ aiLabel, onOpenSettings, onOpenStyle }: TopBarProps) {
+export function TopBar({ aiLabel, onOpenMeetings, onOpenSettings, onOpenStyle }: TopBarProps) {
   return (
     <header className="topbar">
       <div className="topbar-inner">
@@ -28,11 +29,14 @@ export function TopBar({ aiLabel, onOpenSettings, onOpenStyle }: TopBarProps) {
             <span className="status-label">{aiLabel.label}</span>
           </button>
           <span className="topbar-divider" aria-hidden="true" />
+          <button type="button" className="topbar-link" onClick={onOpenMeetings}>
+            <IconFolder size={14} /> <span>Meetings</span>
+          </button>
           <button type="button" className="topbar-link" onClick={onOpenStyle}>
-            <IconBook size={14} /> Style guide
+            <IconBook size={14} /> <span>Style guide</span>
           </button>
           <button type="button" className="topbar-link" onClick={onOpenSettings}>
-            <IconSettings size={14} /> Settings
+            <IconSettings size={14} /> <span>Settings</span>
           </button>
         </div>
       </div>

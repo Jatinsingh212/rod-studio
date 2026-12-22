@@ -17,7 +17,7 @@ import {
   WidthType,
 } from 'docx';
 import type { RodDoc } from '../../shared/types';
-import { romanLower, splitBold, stripBold } from '../../shared/format';
+import { romanLower, splitBold } from '../../shared/format';
 
 /* Geometry measured from the exemplar RoD (Letter, 612 × 792 pt; 1 pt = 20 twips). */
 const PAGE_W = 12240;

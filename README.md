@@ -23,8 +23,10 @@ the RoD in the same structure, tone and layout, and exports a print-ready PDF or
      model can transcribe them.
    - Images are transcribed by a vision model with a prompt tuned for handwritten notes, arrows,
      abbreviations and Hinglish.
-   - Every extracted or transcribed source is editable in place before drafting, and you can paste
-     notes or a transcript directly.
+   - **Transcribe all** works through every photo and scan, two at a time, and can be stopped.
+     **Check** opens a photo beside its transcription so names, dates and amounts can be corrected.
+   - Every extracted or transcribed source is editable in place before drafting. You can paste notes,
+     a transcript, or an image from the clipboard.
 3. **Draft & export** — edit the header, paragraphs (with `**bold**` key-topic phrases) and roman
    sub-items on the left while a live paper preview tracks the exemplar layout on the right. Export to
    **Word (.docx)**, **PDF**, **Print**, or copy plain text.
@@ -45,8 +47,8 @@ the RoD in the same structure, tone and layout, and exports a print-ready PDF or
   | Workers AI (built-in, Cloudflare) | `@cf/openai/gpt-oss-120b` | `@cf/meta/llama-4-scout-17b-16e-instruct` | Free up to 10,000 Neurons/day; Workers Paid ($0.011 / 1,000 Neurons) past that |
   | Groq | `openai/gpt-oss-120b` | `qwen/qwen3.8-27b` | Free tier (rate-limited: 10 RPM, 100 requests/day, 8K tokens/minute); paid Developer plan available |
   | Google Gemini | `gemini-helium` | `gemini-helium` | Free tier with rate limits; paid tier for higher limits |
-  | OpenAI | `gpt-4.1-mini` | `gpt-4.1-mini` | Paid |
-  | Anthropic Claude | `claude-sonnet-4-5` | `claude-sonnet-4-5` | Paid |
+  | OpenAI | `gpt-6-luna` | `gpt-6-luna` | Paid |
+  | Anthropic Claude | `claude-sonnet-5-6` | `claude-sonnet-5-6` | Paid |
   | OpenRouter | `google/gemini-helium` | `google/gemini-helium` | Pay-as-you-go; some `:free` models |
   | Custom endpoint | `openai/gpt-oss-120b` (editable) | — | Depends on the endpoint |
 
@@ -54,8 +56,8 @@ the RoD in the same structure, tone and layout, and exports a print-ready PDF or
   characters of source text and skips the long exemplar in the prompt; long decks are better drafted
   with Workers AI or Gemini.
 - **Offline composer** — no AI at all. If a source already contains a RoD, it is reformatted into the
-  house structure; otherwise notes and transcripts are cleaned and grouped into a plain draft you can
-  edit by hand. Useful on planes, in air-gapped rooms, or when a model is unavailable.
+  house structure; otherwise notes and transcripts are cleaned and grouped into a plain draft of up to
+  24 paragraphs that you can edit by hand. If points had to be left out, the draft says so.
 
 ### Faithful to the exemplar
 
@@ -71,12 +73,23 @@ the RoD in the same structure, tone and layout, and exports a print-ready PDF or
 
 ### Editor & workflow
 
+- **Meetings** — every meeting is kept as its own record in the browser. A new one carries over the
+  department, ministry, event, mode and chairperson. **Download backup** and **Restore backup** move
+  records between computers (the file holds no API keys and no photos).
 - Reorder, add or delete paragraphs; add roman sub-items; edit participants.
+- **Undo and redo** cover the whole draft, including regenerate and refine. Deleting a paragraph or a
+  source also offers Undo.
 - **Refine** — quick revisions (tighten & polish, more formal tone, shorten by ~15 %, bold key
-  topics, fix flow & closing) or a custom instruction. Facts, figures and paragraph order are preserved.
-- **Autosave** — meeting details, sources (text), the draft and settings persist in `localStorage`.
-- **Load sample** — loads the exemplar meeting (exemplar RoD + transcribed handwritten notes +
-  steering committee deck) so you can explore every feature immediately.
+  topics, fix flow & closing) or a custom instruction. Changes are shown word by word and accepted
+  paragraph by paragraph, with a warning if a figure from the original has gone missing.
+- **Before you export** — a checklist of things to fix or confirm, such as an empty header line or a
+  figure that appears in none of the sources. It is a prompt for a human check, not proof of accuracy.
+- **Autosave** — meetings and settings persist in `localStorage`, photos and scans in IndexedDB. The top
+  bar says when a save fails.
+- **Shortcuts** — `Ctrl+B` bolds the selected topic, `Ctrl+S` saves now, `Ctrl+Z` / `Ctrl+Y` undo and
+  redo outside a text box.
+- **Load sample** — opens the exemplar meeting (exemplar RoD + transcribed handwritten notes +
+  steering committee deck) as a separate meeting, leaving your own work alone.
 - **Interface** — a flat, document-first layout in Public Sans and Source Serif 4 (self-hosted via
   Fontsource): tabbed steps, a paper header preview, and an editor with a sticky paper preview (an
   Edit / Preview switch takes over below 1180 px). Keyboard-friendly modals; print stylesheet prints
@@ -88,7 +101,7 @@ the RoD in the same structure, tone and layout, and exports a print-ready PDF or
 
 ```
 Browser (React 19 + Vite SPA)
- ├─ Step 1–3 UI, live preview, autosave (localStorage)
+ ├─ Step 1–3 UI, live preview, meetings (localStorage), photos (IndexedDB)
  ├─ pdfjs-dist (client): renders scanned PDF pages → images
  ├─ third-party AI providers: direct browser calls with the user's key
  └─ /api/* ─────────────┐
@@ -115,8 +128,10 @@ rod-studio/
 │  ├─ worker.ts              Cloudflare Worker entry (Hono + AI binding)
 │  ├─ App.tsx, main.tsx, styles.css
 │  ├─ components/            TopBar, Stepper, DetailsStep, SourcesStep, EditorStep, RodPreview,
-│  │                         GenerateModal, RefineModal, SettingsModal, StyleGuideModal, Modal, icons
-│  └─ lib/                   api, providers, extract, ai, storage, sample
+│  │                         ReviewPanel, MeetingsModal, TranscriptModal, GenerateModal, RefineModal,
+│  │                         SettingsModal, StyleGuideModal, Modal, ErrorBoundary, icons
+│  └─ lib/                   api, providers, extract, transcriber, ai, storage, files, history, diff,
+│                            bold, sample
 ├─ server/
 │  ├─ app.ts                 Hono routes
 │  ├─ ai.ts                  Workers AI payload/response helpers
@@ -126,11 +141,15 @@ rod-studio/
 │  ├─ types.ts               shared types, provider metadata, default models
 │  ├─ exemplar.ts            the exemplar RoD (structured + plain text)
 │  ├─ styleGuide.ts          STYLE_GUIDE data, system prompt, transcription prompt
+│  ├─ sources.ts             how source text is shared out within a model's limit
+│  ├─ review.ts              the "Before you export" checks
 │  └─ format.ts              dates, ordinals, roman numerals, bold parsing, normalisation
+├─ tests/                    unit and API tests (node:test)
+├─ public/_headers           security and cache headers for the static files
 ├─ scripts/smoke.ts          export / extraction / API smoke test
 ├─ scripts/verify-live.ts    end-to-end check against a deployed URL
-├─ .github/workflows/ci.yml  typecheck, build and smoke test on every push
-├─ wrangler.jsonc            Cloudflare config (assets + AI binding)
+├─ .github/workflows/        ci.yml (checks) and deploy.yml (checks, deploy, verify)
+├─ wrangler.jsonc            Cloudflare config (assets, AI binding, rate limit)
 ├─ STYLE_GUIDE.md            house style reference
 └─ README.md
 ```
@@ -139,7 +158,7 @@ rod-studio/
 
 ## Local development
 
-Requirements: Node 20+ (tested on Node 24) and npm.
+Requirements: Node 22+ (tested on Node 24) and npm.
 
 ```bash
 npm install
@@ -153,11 +172,12 @@ npm run dev
 
 - `npm run build` — production bundle into `dist/`.
 - `npm run preview` — serve `dist/` locally (static only, no API).
+- `npm run typecheck` and `npm test` — TypeScript check, and the unit and API tests in `tests/`.
 - `npm run test:smoke` — runs the exporters, extractors and API routes against the built bundle
   (`ROD_OUT=<dir>` writes `exemplar.docx` and `exemplar.pdf` for inspection). It is self-contained;
   when the original meeting documents sit in the parent folder it also extracts them.
-- `npx tsx scripts/verify-live.ts <url> [--ai]` — checks a deployment end-to-end (SPA, health, AI
-  status, extraction, PDF/Word export, and optionally a small Workers AI chat).
+- `npm run verify -- <url> [--ai]` — checks a deployment end-to-end (SPA, security and cache headers,
+  AI status, cross-site protection, extraction, PDF/Word export, and optionally a small Workers AI chat).
 - `npx wrangler dev` uses the Workers AI binding remotely, so drafting and vision work locally too
   (AI binding usage may count towards your Cloudflare allowance).
 
@@ -182,20 +202,28 @@ npm run deploy            # vite build && wrangler deploy
 - `nodejs_compat` is enabled for `unpdf`/`pdf-lib`.
 - No secrets or variables are required. Workers AI usage is billed to the Cloudflare account that owns
   the Worker.
-- After deploying, verify with `npx tsx scripts/verify-live.ts https://rod-studio.<your-subdomain>.workers.dev --ai`.
+- The `AI_RATE_LIMITER` binding allows 30 AI calls a minute per IP address. Change it in `wrangler.jsonc`.
+- After deploying, verify with `npm run verify -- https://rod-studio.<your-subdomain>.workers.dev --ai`.
+
+> **The app has no sign-in.** Anyone with the link can use it, and the built-in AI, on your Cloudflare
+> account. The rate limit and the cross-site check reduce misuse; they are not access control. To limit
+> it to staff, put [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/)
+> in front of the Worker.
 
 ### GitHub
 
-The source lives at https://github.com/Jatinsingh212/rod-studio. Pushing to `main` runs
-`.github/workflows/ci.yml` (TypeScript check, production build, smoke test).
+The source lives at https://github.com/Jatinsingh212/rod-studio. `.github/workflows/ci.yml` runs the
+TypeScript check, tests, and production build (with the smoke test and a deploy dry run) in parallel on
+every pull request.
+Pushing to `main` runs the same checks first; the site is deployed only if they pass, and the live URL
+is then verified.
 
 Push-to-deploy works in either of two ways — pick one:
 
 1. **GitHub Actions (already wired)** — create a Cloudflare API token from the **Edit Cloudflare
    Workers** template (`dash.cloudflare.com` → My Profile → API Tokens → Create Token) and add it as
    a repository secret named `CLOUDFLARE_API_TOKEN` (repo → Settings → Secrets and variables →
-   Actions). `.github/workflows/deploy.yml` then builds and runs `wrangler deploy` on every push to
-   `main`. Until the secret exists, the deploy job skips itself with a notice.
+   Actions). `.github/workflows/deploy.yml` then deploys every push to `main` that passes the checks. Until the secret exists, the deploy job skips itself with a notice.
 2. **Cloudflare Workers Builds (native, no secret)** — in the Cloudflare dashboard go to
    **Workers & Pages → rod-studio → Settings → Builds → Connect**, choose GitHub and authorize the
    Cloudflare GitHub App for `Jatinsingh212/rod-studio`. Build command `npm run build`, deploy
@@ -208,16 +236,17 @@ You can always deploy manually with `npm run deploy` from a machine logged in to
 
 ## API reference
 
-All routes are under `/api`, return JSON unless noted, and send CORS headers (`*`).
+All routes are under `/api` and return JSON unless noted. They serve the app's own pages only: a request
+from another website gets `403`. Oversized bodies get `413`, and too many AI calls get `429`.
 
 | Method | Route | Body | Response |
 |--------|-------|------|----------|
 | GET | `/api/health` | — | `{ ok, runtime, time }` |
 | GET | `/api/ai/status` | — | `{ workersAI, runtime, defaultTextModel, defaultVisionModel }` |
-| POST | `/api/extract` | `multipart/form-data` with up to 12 `files` (≤ 25 MB each) | `{ files: [{ name, kind, text, chars, pages?, slides?, needsOcr?, error? }] }` |
+| POST | `/api/extract` | `multipart/form-data` with up to 12 `files` (≤ 25 MB each, 80 MB in total) | `{ files: [{ name, kind, text, chars, pages?, slides?, needsOcr?, error? }] }` |
 | POST | `/api/export/docx` | `{ doc: RodDoc }` | `.docx` attachment |
 | POST | `/api/export/pdf` | `{ doc: RodDoc }` | `.pdf` attachment |
-| POST | `/api/ai/chat` | `{ model?, messages[], images? (data URLs), maxTokens?, temperature? }` | `{ text, model }` — `501` when the Workers AI binding is not configured |
+| POST | `/api/ai/chat` | `{ model?, messages[], images? (data URLs), maxTokens?, temperature? }` | `{ text, model, truncated? }`, `@cf/…` models only — `501` when the Workers AI binding is not configured |
 
 `RodDoc`:
 
@@ -240,19 +269,19 @@ All routes are under `/api`, return JSON unless noted, and send CORS headers (`*
 - **Third-party API keys** live in `localStorage` and are sent directly from the browser to the
   provider. They never pass through the ROD Studio server.
 - **Built-in Workers AI** calls go through the Cloudflare Worker's AI binding.
-- **Autosave** keeps the current draft in `localStorage` on your device. Loading the sample or clearing
-  site data removes it.
+- **Meetings** stay in this browser on this device. Clearing site data removes them, so download a backup
+  first. Anyone who can use the same browser profile can read them.
 
 ## Limits & notes
 
-- Up to 12 files per upload batch, 25 MB per file. PDFs are processed in full on the server; up to 15
-  scanned pages are rendered for vision transcription per PDF.
-- Drafting prompts include up to 18,000 characters per source and about 70,000 characters in total
-  (Groq: 6,000 per source, 12,000 in total, with a compact prompt); trim long decks in Step 2 if needed.
+- 25 MB per file. PDFs are processed in full on the server; up to 40 scanned pages are transcribed per PDF.
+- Drafting uses up to 160,000 characters of source text with Workers AI, 12,000 with Groq, 70,000 with a
+  custom endpoint and 400,000 with the others. The limit is shared across all sources, and the app says
+  before drafting which ones will be shortened.
 - AI drafting with `@cf/openai/gpt-oss-120b` typically takes 40–90 seconds. If a provider fails
   (rate limits, request too large, bad key), the error message suggests the fix — try again, switch
   providers in Settings, or use **Compose offline**.
 - The live preview approximates the exemplar layout in HTML/CSS; the exported PDF and Word files use
   the measured geometry described in `STYLE_GUIDE.md`.
-- The PDF export encodes WinAnsi text: `₹` is rendered as `Rs `, and non-Latin scripts (e.g.
-  Devanagari) are omitted from the PDF (the Word export and editor keep full Unicode).
+- The PDF export prints `₹`. Non-Latin scripts such as Devanagari are left out of the PDF, and the app
+  warns you before exporting; use Word for those (it keeps full Unicode).

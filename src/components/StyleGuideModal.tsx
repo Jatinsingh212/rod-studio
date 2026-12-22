@@ -2,13 +2,11 @@ import { STYLE_GUIDE } from '../../shared/styleGuide';
 import { Modal } from './Modal';
 
 interface StyleGuideModalProps {
-  open: boolean;
   onClose: () => void;
   onLoadSample: () => void;
 }
 
-export function StyleGuideModal({ open, onClose, onLoadSample }: StyleGuideModalProps) {
-  if (!open) return null;
+export function StyleGuideModal({ onClose, onLoadSample }: StyleGuideModalProps) {
   return (
     <Modal
       size="lg"

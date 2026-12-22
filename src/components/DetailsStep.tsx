@@ -1,7 +1,7 @@
 import type { MeetingDetails } from '../../shared/types';
 import { formatHeaderDate } from '../../shared/format';
 import { DateLine } from './DateText';
-import { IconArrowRight, IconCheck } from './icons';
+import { IconArrowRight } from './icons';
 
 const MODES = ['Virtual Meeting', 'In-person Meeting', 'Hybrid Mode', 'Video Conference'];
 
@@ -151,10 +151,8 @@ export function DetailsStep({ details, onChange, onNext }: DetailsStepProps) {
           </div>
 
           <div className="step-actions">
-            <span className="saved-note">
-              <IconCheck size={13} /> Saved in this browser
-            </span>
-            <button type="button" className="btn btn-primary" onClick={onNext}>
+            {!details.committee.trim() && <span className="hint">Add the committee or meeting name to complete the header.</span>}
+            <button type="button" className="btn btn-primary push" onClick={onNext}>
               Sources <IconArrowRight size={15} />
             </button>
           </div>

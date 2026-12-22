@@ -30,6 +30,31 @@ export function extractAiText(res: any): string {
   return '';
 }
 
+/** True when the model stopped because it hit the output limit. */
+export function isTruncated(res: any): boolean {
+  const r = res?.result ?? res;
+  return r?.choices?.[0]?.finish_reason === 'length';
+}
+
+/** Total characters of prompt text accepted per request (the client budgets well below this). */
+export const MAX_PROMPT_CHARS = 400_000;
+export const MAX_IMAGES = 4;
+
+/** Reject anything the app itself would never send. Returns a message, or null when the request is fine. */
+export function validateChat(body: AiChatRequest | null): string | null {
+  if (!Array.isArray(body?.messages) || !body.messages.length) return 'messages[] is required.';
+  if (body.messages.length > 20) return 'Too many messages.';
+  let chars = 0;
+  for (const m of body.messages) {
+    if (!m || !['system', 'user', 'assistant'].includes(m.role) || typeof m.content !== 'string') return 'Each message needs a role and text content.';
+    chars += m.content.length;
+  }
+  if (chars > MAX_PROMPT_CHARS) return 'The sources are too long for one request. Remove or trim a source and try again.';
+  if (body.images !== undefined && (!Array.isArray(body.images) || body.images.length > MAX_IMAGES)) return `Send at most ${MAX_IMAGES} images per request.`;
+  if (body.model !== undefined && !/^@cf\/[\w.-]+\/[\w.-]+$/.test(body.model)) return 'Only Workers AI models (@cf/…) can be used here. Pick another provider in Settings for other models.';
+  return null;
+}
+
 export interface AiChatRequest {
   model?: string;
   messages: { role: 'system' | 'user' | 'assistant'; content: string }[];

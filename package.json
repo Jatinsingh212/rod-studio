@@ -1,7 +1,7 @@
 {
   "name": "rod-studio",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "ROD Studio — turns meeting notes, transcripts, presentations and minutes into an official Record of Discussion (RoD) in the Department of Sports format.",
   "scripts": {
@@ -10,10 +10,13 @@
     "preview": "vite preview",
     "worker:dev": "wrangler dev",
     "deploy": "npm run build && wrangler deploy",
-    "test:smoke": "node --import tsx scripts/smoke.ts"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test \"tests/*.test.ts\"",
+    "test:smoke": "node --import tsx scripts/smoke.ts",
+    "verify": "node --import tsx scripts/verify-live.ts"
   },
   "engines": {
-    "node": "24.x"
+    "node": ">=22"
   },
   "dependencies": {
     "@fontsource-variable/public-sans": "^5.3.1",

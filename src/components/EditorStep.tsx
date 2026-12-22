@@ -1,24 +1,23 @@
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type CSSProperties,
-  type Dispatch,
-  type SetStateAction,
-} from 'react';
-import type { AIStatus, AISettings, MeetingDetails, RodDoc, RodHeader, RodParagraph, SourceItem } from '../../shared/types';
-import { bodyWordCount, romanLower, rodToPlainText, uid } from '../../shared/format';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type SetStateAction } from 'react';
+import type { MeetingDetails, RodDoc, RodHeader, RodParagraph, SourceItem } from '../../shared/types';
+import { bodyWordCount, headerFromDetails, romanLower, rodToPlainText, uid } from '../../shared/format';
+import { conflictingDates, reviewRod, type ReviewIssue } from '../../shared/review';
 import { api, downloadBlob } from '../lib/api';
-import type { ToastMessage } from '../types';
+import { toggleBold } from '../lib/bold';
+import type { ShowToast } from '../types';
+import { ReviewPanel } from './ReviewPanel';
 import { RodPreview } from './RodPreview';
 import {
+  IconBold,
+  IconRedo,
+  IconUndo,
   IconArrowDown,
   IconArrowLeft,
   IconArrowUp,
   IconCopy,
   IconDownload,
   IconFilePlus,
+  IconInfo,
   IconFileText,
   IconMinus,
   IconPen,
@@ -30,15 +29,18 @@ import {
 
 interface EditorStepProps {
   doc: RodDoc;
-  setDoc: Dispatch<SetStateAction<RodDoc>>;
+  /** Pass a key when called from a text field, so typing undoes in sensible steps. */
+  setDoc: (action: SetStateAction<RodDoc>, key?: string) => void;
+  undo: () => void;
+  redo: () => void;
+  canUndo: boolean;
+  canRedo: boolean;
   details: MeetingDetails;
   sources: SourceItem[];
-  settings: AISettings;
-  aiStatus: AIStatus | null;
   onBack: () => void;
   onOpenGenerate: () => void;
   onOpenRefine: () => void;
-  onToast: (kind: ToastMessage['kind'], text: string) => void;
+  onToast: ShowToast;
 }
 
 const ZOOM_MIN = 0.45;
@@ -57,10 +59,12 @@ function clampZoom(z: number): number {
 export function EditorStep({
   doc,
   setDoc,
+  undo,
+  redo,
+  canUndo,
+  canRedo,
   details,
   sources,
-  settings,
-  aiStatus,
   onBack,
   onOpenGenerate,
   onOpenRefine,
@@ -72,10 +76,6 @@ export function EditorStep({
   const [view, setView] = useState<'edit' | 'preview'>('edit');
   const shellRef = useRef<HTMLDivElement>(null);
   const userZoomed = useRef(false);
-
-  // `settings` and `aiStatus` are part of the shared editor props; AI actions live in the modals.
-  void settings;
-  void aiStatus;
 
   const fitZoom = useCallback(() => {
     const el = shellRef.current;
@@ -115,16 +115,42 @@ export function EditorStep({
 
   /* ---------------- doc mutations ---------------- */
   const updateHeader = (patch: Partial<RodHeader>) =>
-    setDoc((d) => ({ ...d, header: { ...d.header, ...patch } }));
+    setDoc((d) => ({ ...d, header: { ...d.header, ...patch } }), `header:${Object.keys(patch)[0]}`);
 
   const updatePara = (id: string, patch: Partial<RodParagraph>) =>
-    setDoc((d) => ({ ...d, paragraphs: d.paragraphs.map((p) => (p.id === id ? { ...p, ...patch } : p)) }));
+    setDoc((d) => ({ ...d, paragraphs: d.paragraphs.map((p) => (p.id === id ? { ...p, ...patch } : p)) }), `para:${id}`);
 
-  const addPara = () =>
-    setDoc((d) => ({ ...d, paragraphs: [...d.paragraphs, { id: uid('p'), text: '' }] }));
+  /** Add an empty paragraph after `afterId` (or at the end) and put the cursor in it. */
+  const addPara = (afterId?: string) => {
+    const id = uid('p');
+    setDoc((d) => {
+      const at = afterId ? d.paragraphs.findIndex((p) => p.id === afterId) + 1 : d.paragraphs.length;
+      return { ...d, paragraphs: [...d.paragraphs.slice(0, at), { id, text: '' }, ...d.paragraphs.slice(at)] };
+    });
+    window.setTimeout(() => document.getElementById(`para-${id}`)?.focus(), 0);
+  };
 
-  const removePara = (id: string) =>
+  const removePara = (id: string) => {
+    const no = doc.paragraphs.findIndex((p) => p.id === id) + 1;
     setDoc((d) => ({ ...d, paragraphs: d.paragraphs.filter((p) => p.id !== id) }));
+    onToast('info', `Paragraph ${no} deleted.`, { label: 'Undo', run: undo });
+  };
+
+  const boldPara = (id: string) => {
+    const el = document.getElementById(`para-${id}`) as HTMLTextAreaElement | null;
+    if (!el) return;
+    const next = toggleBold(el.value, el.selectionStart, el.selectionEnd);
+    if (next.text !== el.value) updatePara(id, { text: next.text });
+    el.focus();
+    window.setTimeout(() => el.setSelectionRange(next.start, next.end), 0);
+  };
+
+  const onParaKey = (id: string) => (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
+      e.preventDefault();
+      boldPara(id);
+    }
+  };
 
   const movePara = (id: string, dir: -1 | 1) =>
     setDoc((d) => {
@@ -148,7 +174,7 @@ export function EditorStep({
       paragraphs: d.paragraphs.map((p) =>
         p.id === id ? { ...p, subItems: (p.subItems || []).map((s, i) => (i === idx ? text : s)) } : p,
       ),
-    }));
+    }), `sub:${id}:${idx}`);
 
   const removeSub = (id: string, idx: number) =>
     setDoc((d) => ({
@@ -170,7 +196,7 @@ export function EditorStep({
     setDoc((d) => ({
       ...d,
       participants: d.participants.map((p, i) => (i === idx ? { ...p, ...patch } : p)),
-    }));
+    }), `person:${idx}:${Object.keys(patch)[0]}`);
 
   const removeParticipant = (idx: number) =>
     setDoc((d) => ({
@@ -193,7 +219,11 @@ export function EditorStep({
     try {
       const { blob, filename } = await api.exportDoc(kind, doc);
       downloadBlob(blob, filename);
-      onToast('success', `${kind === 'pdf' ? 'PDF' : 'Word file'} downloaded — ${filename}`);
+      const fixes = issues.filter((i) => i.level === 'fix').length;
+      onToast(
+        fixes ? 'info' : 'success',
+        `${kind === 'pdf' ? 'PDF' : 'Word file'} downloaded — ${filename}${fixes ? `. ${fixes} point${fixes === 1 ? '' : 's'} still to fix before you issue it.` : ''}`,
+      );
     } catch (e: any) {
       onToast('error', e?.message || `Could not build the ${kind.toUpperCase()} file.`);
     } finally {
@@ -234,7 +264,32 @@ export function EditorStep({
           : gen === 'offline+ai'
             ? 'Offline draft, refined with AI'
             : '';
-  const committeeMismatch = details.committee.trim() !== '' && details.committee !== doc.header.committee;
+
+  /* ---------------- review ---------------- */
+  // Deferred so that long documents stay responsive while typing.
+  const reviewedDoc = useDeferredValue(doc);
+  const sourcesWithText = useMemo(() => sources.filter((s) => s.text.trim()), [sources]);
+  const wantedHeader = headerFromDetails(details);
+  if (!details.committee.trim()) wantedHeader.committee = doc.header.committee;
+  // Never offer to overwrite the header with a date the sources contradict.
+  const detailsTrusted = useMemo(() => conflictingDates(details.dateISO, sourcesWithText).length === 0, [details.dateISO, sourcesWithText]);
+  const headerDiffers = detailsTrusted && (Object.keys(wantedHeader) as (keyof RodHeader)[]).some((k) => wantedHeader[k].trim() !== doc.header[k].trim());
+  const issues = useMemo(() => reviewRod(reviewedDoc, details, sourcesWithText), [reviewedDoc, details, sourcesWithText]);
+  const flagged = useMemo(() => {
+    const m = new Map<string, ReviewIssue['level']>();
+    for (const i of issues) if (i.target.area === 'paragraph' && m.get(i.target.id) !== 'fix') m.set(i.target.id, i.level);
+    return m;
+  }, [issues]);
+
+  const goTo = (t: ReviewIssue['target']) => {
+    setView('edit');
+    window.setTimeout(() => {
+      const el = document.getElementById(t.area === 'paragraph' ? `para-${t.id}` : t.area === 'header' ? 'h-dept' : 'participants');
+      el?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      el?.focus({ preventScroll: true });
+    }, 0);
+  };
+  const trimmed = doc.meta?.trimmed || [];
 
   return (
     <section className="editor-step" data-view={view}>
@@ -270,6 +325,13 @@ export function EditorStep({
           )}
         </div>
         <div className="docbar-actions">
+          <button type="button" className="btn btn-ghost btn-sm btn-icon" onClick={undo} disabled={!canUndo} title="Undo" aria-label="Undo">
+            <IconUndo size={15} />
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm btn-icon" onClick={redo} disabled={!canRedo} title="Redo" aria-label="Redo">
+            <IconRedo size={15} />
+          </button>
+          <span className="docbar-divider" aria-hidden="true" />
           <button type="button" className="btn btn-ghost btn-sm" onClick={handleCopy} disabled={!hasContent} title="Copy as plain text">
             <IconCopy size={14} /> <span className="hide-sm">{copied ? 'Copied' : 'Copy'}</span>
           </button>
@@ -298,11 +360,39 @@ export function EditorStep({
       <div className="editor-layout">
         {/* ------------------------------ editor column ------------------------------ */}
         <div className="editor-col">
+          {trimmed.length > 0 && (
+            <div className="note note-warn">
+              <IconInfo size={15} />
+              <div>
+                This draft was written without all of {trimmed.map((t) => `“${t.name}” (${Math.round((t.used / t.total) * 100)}% read)`).join(', ')}. Check those sources for anything missing.
+              </div>
+            </div>
+          )}
+          {gen === 'offline' && doc.meta?.notes && (
+            <div className="note note-muted">
+              <IconInfo size={15} />
+              <div>{doc.meta.notes}</div>
+            </div>
+          )}
+
+          {hasContent && <ReviewPanel issues={issues} traceable={sourcesWithText.length > 0} onGo={goTo} />}
+
           <section className="panel">
             <div className="panel-head">
               <h2>Header block</h2>
               <span className="panel-hint">Six centred bold lines</span>
             </div>
+            {headerDiffers && (
+              <div className="note note-muted">
+                <IconInfo size={15} />
+                <div>
+                  This header differs from Meeting details.{' '}
+                  <button type="button" className="link-btn" onClick={() => setDoc((d) => ({ ...d, header: wantedHeader }))}>
+                    Use meeting details
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="form-grid tight">
               <div className="field">
                 <label htmlFor="h-dept">Department</label>
@@ -337,7 +427,7 @@ export function EditorStep({
                 Paragraphs <span className="count">{doc.paragraphs.length}</span>
               </h2>
               <span className="panel-hint">
-                Bold a topic with <code>**two asterisks**</code>
+                Select a key topic and press <kbd>Ctrl</kbd> <kbd>B</kbd> to bold it
               </span>
             </div>
 
@@ -348,7 +438,7 @@ export function EditorStep({
                   <button type="button" className="btn btn-primary btn-sm" onClick={onOpenGenerate}>
                     <IconFilePlus size={14} /> Generate draft
                   </button>
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={addPara}>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => addPara()}>
                     <IconPlus size={14} /> Add paragraph
                   </button>
                 </div>
@@ -356,10 +446,29 @@ export function EditorStep({
             ) : (
               <div className="para-list">
                 {doc.paragraphs.map((p, idx) => (
-                  <div className="para-item" key={p.id}>
+                  <div className={`para-item${flagged.has(p.id) ? ` flag-${flagged.get(p.id)}` : ''}`} key={p.id}>
                     <div className="para-head">
                       <span className="para-no">{idx + 1}.</span>
                       <div className="para-tools">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => boldPara(p.id)}
+                          aria-label={`Bold the selected words in paragraph ${idx + 1}`}
+                          title="Bold selection (Ctrl+B)"
+                        >
+                          <IconBold size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => addPara(p.id)}
+                          aria-label={`Insert a paragraph after ${idx + 1}`}
+                          title="Insert paragraph below"
+                        >
+                          <IconPlus size={14} />
+                        </button>
                         <button
                           type="button"
                           className="icon-btn"
@@ -392,7 +501,9 @@ export function EditorStep({
                       </div>
                     </div>
                     <textarea
+                      id={`para-${p.id}`}
                       className="para-input"
+                      onKeyDown={onParaKey(p.id)}
                       rows={rowsFor(p.text, 3, 12, 72)}
                       value={p.text}
                       placeholder="Paragraph text…"
@@ -432,13 +543,13 @@ export function EditorStep({
             )}
 
             {doc.paragraphs.length > 0 && (
-              <button type="button" className="btn-add" onClick={addPara}>
+              <button type="button" className="btn-add" onClick={() => addPara()}>
                 <IconPlus size={15} /> Add paragraph
               </button>
             )}
           </section>
 
-          <section className="panel">
+          <section className="panel" id="participants" tabIndex={-1}>
             <div className="panel-head">
               <h2>
                 List of Participants <span className="count">{doc.participants.length}</span>
@@ -522,11 +633,6 @@ export function EditorStep({
               <RodPreview doc={doc} />
             </div>
           </div>
-          {committeeMismatch && (
-            <p className="preview-warn">
-              Meeting details say “{details.committee}” — the header block says “{doc.header.committee || '—'}”.
-            </p>
-          )}
         </div>
       </div>
     </section>

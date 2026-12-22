@@ -11,6 +11,26 @@ export interface CallOptions {
   temperature?: number;
   /** Ask the provider for a JSON response where supported. */
   json?: boolean;
+  /** Cancels the request when aborted. */
+  signal?: AbortSignal;
+}
+
+/** Thrown when the model ran out of output room, so callers can explain rather than retry blindly. */
+export class TruncatedError extends Error {
+  constructor() {
+    super('The model ran out of room before finishing. Remove a source, or choose a model with a larger output limit in Settings.');
+    this.name = 'TruncatedError';
+  }
+}
+
+/** True when the user cancelled the request. */
+export function isAbort(e: unknown): boolean {
+  return (e as { name?: string } | null)?.name === 'AbortError';
+}
+
+/** OpenAI reasoning models reject a custom temperature and spend part of the output budget on thinking. */
+function isOpenAiReasoning(model: string): boolean {
+  return /^(?:gpt-(?:[5-9]|\d{2})|o\d)/i.test(model);
 }
 
 export interface CallResult {
@@ -75,15 +95,20 @@ export function visionReady(settings: AISettings, aiStatus: AIStatus | null): { 
 
 type Json = Record<string, string>;
 
-async function postJson(url: string, headers: Json, body: unknown): Promise<any> {
+/** Extra output tokens allowed for models that think before answering. */
+const THINKING_ROOM = 8000;
+
+async function postJson(url: string, headers: Json, body: unknown, signal?: AbortSignal): Promise<any> {
   let res: Response;
   try {
     res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
       body: JSON.stringify(body),
+      signal,
     });
   } catch (e: any) {
+    if (isAbort(e)) throw e;
     const msg = String(e?.message || e || '');
     if (/failed to fetch|networkerror|load failed/i.test(msg)) {
       throw new Error(
@@ -160,14 +185,15 @@ export async function callModel(settings: AISettings, aiStatus: AIStatus | null,
       { role: 'system', content: opts.system },
       { role: 'user', content: opts.user },
     ];
-    const res = await api.workersChat({ model, messages, images: hasImages ? images : undefined, maxTokens, temperature });
+    const res = await api.workersChat({ model, messages, images: hasImages ? images : undefined, maxTokens, temperature }, opts.signal);
     const text = (res.text || '').trim();
+    if (res.truncated && opts.json) throw new TruncatedError();
     if (!text) throw new Error('Workers AI returned an empty response. Try again or switch provider in Settings.');
     return { text, model: res.model || model, provider };
   }
 
   if (provider === 'gemini') {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.apiKey.trim())}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     const parts: any[] = [{ text: opts.user }];
     for (const img of images) {
       const { mime, data } = parseDataUrl(img);
@@ -182,8 +208,10 @@ export async function callModel(settings: AISettings, aiStatus: AIStatus | null,
         ...(opts.json ? { responseMimeType: 'application/json' } : {}),
       },
     };
-    const data = await postJson(url, {}, body);
+    // The key travels in a header: URLs end up in history, logs and proxies.
+    const data = await postJson(url, { 'x-goog-api-key': settings.apiKey.trim() }, body, opts.signal);
     const candidate = data?.candidates?.[0];
+    if (candidate?.finishReason === 'MAX_TOKENS' && opts.json) throw new TruncatedError();
     const text = (candidate?.content?.parts || [])
       .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
       .join('')
@@ -222,9 +250,10 @@ export async function callModel(settings: AISettings, aiStatus: AIStatus | null,
         { role: 'system', content: opts.system },
         { role: 'user', content: openAiUserContent(opts.user, hasImages ? images : undefined) },
       ],
-      temperature,
     };
-    if (provider === 'openai' || provider === 'groq') body.max_completion_tokens = maxTokens;
+    const reasoning = provider === 'openai' && isOpenAiReasoning(model);
+    if (!reasoning) body.temperature = temperature;
+    if (provider === 'openai' || provider === 'groq') body.max_completion_tokens = reasoning ? maxTokens + THINKING_ROOM : maxTokens;
     else body.max_tokens = maxTokens;
     if (provider === 'groq' && /gpt-oss/i.test(model)) {
       // Keep reasoning short so the JSON answer fits inside the free-tier token budget.
@@ -232,7 +261,8 @@ export async function callModel(settings: AISettings, aiStatus: AIStatus | null,
       body.include_reasoning = false;
     }
     if (opts.json && provider !== 'custom') body.response_format = { type: 'json_object' };
-    const data = await postJson(url, headers, body);
+    const data = await postJson(url, headers, body, opts.signal);
+    if (data?.choices?.[0]?.finish_reason === 'length' && opts.json) throw new TruncatedError();
     const text = extractOpenAiText(data).trim();
     if (!text) throw new Error(`${PROVIDER_META[provider].label} returned an empty response. Try again or switch provider in Settings.`);
     return { text, model, provider };
@@ -245,10 +275,10 @@ export async function callModel(settings: AISettings, aiStatus: AIStatus | null,
     if (data) content.push({ type: 'image', source: { type: 'base64', media_type: mime, data } });
   }
   content.push({ type: 'text', text: opts.user });
+  // Current Claude models reject sampling parameters, and their thinking counts towards max_tokens.
   const body = {
     model,
-    max_tokens: maxTokens,
-    temperature,
+    max_tokens: maxTokens + THINKING_ROOM,
     system: opts.system,
     messages: [{ role: 'user', content }],
   };
@@ -260,7 +290,9 @@ export async function callModel(settings: AISettings, aiStatus: AIStatus | null,
       'anthropic-dangerous-direct-browser-access': 'true',
     },
     body,
+    opts.signal,
   );
+  if (data?.stop_reason === 'max_tokens' && opts.json) throw new TruncatedError();
   const text = (data?.content || [])
     .filter((c: any) => c?.type === 'text')
     .map((c: any) => c.text || '')

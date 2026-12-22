@@ -1,17 +1,22 @@
 import { Hono } from 'hono';
-import { cors } from 'hono/cors';
+import { bodyLimit } from 'hono/body-limit';
+import { secureHeaders } from 'hono/secure-headers';
 import type { RodDoc } from '../shared/types';
 import { WORKERS_AI_TEXT_MODEL, WORKERS_AI_VISION_MODEL } from '../shared/types';
 import { normalizeRod } from '../shared/format';
 import { extractFile } from './extract';
 import { renderRodDocx, rodFileName } from './export/docx';
 import { renderRodPdf } from './export/pdf';
-import { buildWorkersAiInput, extractAiText, type AiChatRequest } from './ai';
+import { buildWorkersAiInput, extractAiText, isTruncated, validateChat, type AiChatRequest } from './ai';
 
 export interface Bindings {
   /** Workers AI binding (configured in wrangler.jsonc) */
   AI?: {
     run: (model: string, input: any) => Promise<any>;
+  };
+  /** Per-visitor limit on AI calls (configured in wrangler.jsonc) */
+  AI_RATE_LIMITER?: {
+    limit: (opts: { key: string }) => Promise<{ success: boolean }>;
   };
   /** Static assets binding (Cloudflare Workers) */
   ASSETS?: unknown;
@@ -21,15 +26,40 @@ type Env = { Bindings: Bindings };
 
 export const app = new Hono<Env>();
 
-app.use(
-  '/api/*',
-  cors({
-    origin: '*',
-    allowMethods: ['GET', 'POST', 'OPTIONS'],
-    allowHeaders: ['Content-Type'],
-    maxAge: 86400,
-  }),
-);
+const MB = 1024 * 1024;
+const LOCAL_HOST = /^(?:localhost|127\.0\.0\.1|\[::1\])$/;
+
+app.use('/api/*', secureHeaders({ xFrameOptions: 'DENY', referrerPolicy: 'no-referrer' }));
+
+/**
+ * The API exists for this app only. Browsers always send Origin on cross-site POSTs, so other
+ * websites cannot spend this account's AI allowance or use the exporters. (Vite's dev server on
+ * another localhost port is allowed when the API itself runs locally.)
+ */
+app.use('/api/*', async (c, next) => {
+  const origin = c.req.header('Origin');
+  if (origin) {
+    const self = new URL(c.req.url);
+    let from: URL | null = null;
+    try {
+      from = new URL(origin);
+    } catch {
+      /* "null" and malformed origins are refused below */
+    }
+    const local = !!from && LOCAL_HOST.test(from.hostname) && LOCAL_HOST.test(self.hostname);
+    if (!from || (from.host !== self.host && !local)) {
+      return c.json({ error: 'This API only accepts requests from ROD Studio itself.' }, 403);
+    }
+  }
+  await next();
+});
+
+const limit = (maxSize: number, what: string) =>
+  bodyLimit({ maxSize, onError: (c) => c.json({ error: `${what} is too large (limit ${Math.round(maxSize / MB)} MB).` }, 413) });
+
+app.use('/api/extract', limit(80 * MB, 'The upload'));
+app.use('/api/export/*', limit(2 * MB, 'The document'));
+app.use('/api/ai/chat', limit(20 * MB, 'The request'));
 
 app.get('/api/health', (c) =>
   c.json({
@@ -122,16 +152,19 @@ app.post('/api/ai/chat', async (c) => {
   } catch {
     return c.json({ error: 'Invalid JSON body.' }, 400);
   }
-  if (!Array.isArray(body?.messages) || !body.messages.length) {
-    return c.json({ error: 'messages[] is required.' }, 400);
+  const invalid = validateChat(body);
+  if (invalid) return c.json({ error: invalid }, 400);
+  if (c.env?.AI && c.env.AI_RATE_LIMITER) {
+    const { success } = await c.env.AI_RATE_LIMITER.limit({ key: c.req.header('CF-Connecting-IP') || 'unknown' });
+    if (!success) return c.json({ error: 'Too many AI requests in the last minute. Wait a minute and try again.' }, 429);
   }
   const { model, input } = buildWorkersAiInput(body);
   try {
     if (c.env?.AI) {
       const res = await c.env.AI.run(model, input);
       const text = extractAiText(res);
-      if (!text) return c.json({ error: 'The model returned an empty response.', raw: res }, 502);
-      return c.json({ text, model });
+      if (!text) return c.json({ error: 'The model returned an empty response. Try again.' }, 502);
+      return c.json({ text, model, truncated: isTruncated(res) });
     }
     return c.json(
       {

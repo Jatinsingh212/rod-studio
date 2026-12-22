@@ -12,8 +12,15 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  APP_URL: https://rod-studio.ir-module.workers.dev
+
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   deploy:
+    needs: checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -49,3 +56,8 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: 239a83e7a07784c91fa1c1d69ffc4905
+
+      # A deployment that cannot serve the app, read files or export documents fails here.
+      - if: steps.creds.outputs.ready == 'true'
+        name: Verify the live site
+        run: sleep 10 && npm run verify -- "$APP_URL"
